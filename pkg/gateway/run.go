@@ -305,7 +305,8 @@ func (g *Gateway) Run(ctx context.Context) error {
 		HasResources: true,
 		HasTools:     true,
 	}
-	skillsMiddleware := g.configureSkills(serverOptions, os.Getenv("DOCKER_MCP_SKILLS_SERVERS"))
+	skillServers, skillsSet := os.LookupEnv("DOCKER_MCP_SKILLS_SERVERS")
+	skillsMiddleware := g.configureSkills(serverOptions, skillServers, skillsSet)
 	g.mcpServer = mcp.NewServer(&mcp.Implementation{
 		Name: "Docker AI MCP Gateway", Version: "2.0.1",
 	}, serverOptions)

@@ -1,9 +1,14 @@
 # Experimental Skills over MCP
 
-Set the environment variable `DOCKER_MCP_SKILLS_SERVERS` on the gateway process
-to a comma-separated list of **active catalog server names** (not image names).
-The default is off. Leaving the variable empty does not change ordinary tool,
-resource or prompt behavior. The setting does not enable any server, change
+Set `DOCKER_MCP_SKILLS_SERVERS` on the gateway process:
+
+- Unset (default): disable Skills forwarding.
+- Explicitly empty (`DOCKER_MCP_SKILLS_SERVERS=""`): forward skills from all active catalog servers that advertise the extension. This includes newly enabled providers on the next gateway startup.
+- Comma-separated catalog server names (not image names): forward only the named providers. A list of only whitespace or separators stays disabled.
+
+**Upgrade note:** remove the variable entirely to keep forwarding disabled if your deployment previously set an empty value. Restart the gateway after changing the setting.
+
+The setting does not enable any server, change
 tool filters, authorize a new gateway client or execute any skill. Skills
 forwarding is available in the file-based gateway mode (catalog and server
 flags), not in the `--profile` working-set mode. Providers must be active at

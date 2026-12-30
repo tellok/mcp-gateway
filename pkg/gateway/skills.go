@@ -34,7 +34,13 @@ type gatewaySkill struct {
 	files     map[string]skillResource
 }
 
-func (g *Gateway) configureSkills(options *mcp.ServerOptions, names string) mcp.Middleware {
+func (g *Gateway) configureSkills(options *mcp.ServerOptions, names string, configured bool) mcp.Middleware {
+	if !configured {
+		return nil
+	}
+	// Only an explicitly empty value opts in to every active provider.
+	// A malformed list (e.g. spaces and commas) must not broaden access.
+	all := names == ""
 	allow := make(map[string]bool)
 	for _, name := range strings.Split(names, ",") {
 		if name = strings.TrimSpace(name); name != "" {
@@ -44,13 +50,13 @@ func (g *Gateway) configureSkills(options *mcp.ServerOptions, names string) mcp.
 	// Only expose providers from the fixed file/legacy mode. Profiles are
 	// global in the upstream process and do not imply caller isolation.
 	_, fileMode := g.configurator.(*FileBasedConfiguration)
-	if len(allow) == 0 || !fileMode {
+	if !fileMode || (!all && len(allow) == 0) {
 		return nil
 	}
 	// An agent activating a new profile later cannot add a new skill source.
 	active := make(map[string]bool)
 	for _, name := range g.configuration.ServerNames() {
-		if allow[name] {
+		if all || allow[name] {
 			active[name] = true
 		}
 	}

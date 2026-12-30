@@ -24,15 +24,20 @@ type skillsTestClient struct {
 func (c *skillsTestClient) Session() *mcp.ClientSession { return c.session }
 
 func TestNativeSkillsGateway(t *testing.T) {
+	t.Run("allowlist", func(t *testing.T) { testSkillsProviders(t, "allowed-a, allowed-b,legacy", 2) })
+	t.Run("explicit empty", func(t *testing.T) { testSkillsProviders(t, "", 3) })
+}
+
+func testSkillsProviders(t *testing.T, names string, want int) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	g := NewGateway(Config{}, nil)
 	g.configuration = Configuration{
-		serverNames: []string{"allowed-a", "allowed-b", "legacy", "not-selected"},
+		serverNames: []string{"allowed-a", "allowed-b", "not-selected", "legacy"},
 		servers:     map[string]catalog.Server{},
 	}
 	opt := &mcp.ServerOptions{}
-	mw := g.configureSkills(opt, "allowed-a, allowed-b,legacy")
+	mw := g.configureSkills(opt, names, true)
 	g.mcpServer = mcp.NewServer(&mcp.Implementation{Name: "gateway", Version: "test"}, opt)
 	g.mcpServer.AddReceivingMiddleware(mw)
 	ct, st := mcp.NewInMemoryTransports()
@@ -45,7 +50,7 @@ func TestNativeSkillsGateway(t *testing.T) {
 	var breakPagination atomic.Bool
 	for _, name := range g.configuration.ServerNames() {
 		g.configuration.servers[name] = catalog.Server{Image: "fake-image"}
-		// The third source does not advertise the extension. It must never receive Skills requests.
+		// The legacy source does not advertise the extension. It must never receive Skills requests.
 		providerOptions := &mcp.ServerOptions{HasResources: true}
 		if name != "legacy" {
 			providerOptions.Capabilities = &mcp.ServerCapabilities{}
@@ -55,7 +60,7 @@ func TestNativeSkillsGateway(t *testing.T) {
 		digest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(file)))
 		manifest := json.RawMessage(fmt.Sprintf(`{"uri":"skill://demo/SKILL.md","frontmatter":{"name":"demo","description":"A harmless demo"},"resources":[{"uri":"skill://demo/SKILL.md","digest":%q,"size":%d},{"uri":"skill://demo/examples/example.md","digest":%q,"size":%d}]}`, digest, len(file), digest, len(file)))
 		providerOptions.GatewaySkillsHandler = func(_ context.Context, method string, _ *mcp.ServerSession, p *mcp.GatewaySkillsParams) (*mcp.GatewaySkillsResult, error) {
-			if name == "legacy" || name == "not-selected" {
+			if name == "legacy" || (names != "" && name == "not-selected") {
 				t.Error("ineligible upstream received a request")
 			}
 			if method == "skills/get" {
@@ -114,8 +119,8 @@ func TestNativeSkillsGateway(t *testing.T) {
 		URI       string
 		Resources []testFile
 	}
-	if err := json.Unmarshal((*listed)["skills"], &entries); err != nil || len(entries) != 2 {
-		t.Fatalf("expected both paginated sources: %v (%+v)", err, entries)
+	if err := json.Unmarshal((*listed)["skills"], &entries); err != nil || len(entries) != want {
+		t.Fatalf("expected %d paginated sources: %v (%+v)", want, err, entries)
 	}
 	if entries[0].URI == entries[1].URI {
 		t.Fatal("namespace collision")
@@ -147,10 +152,13 @@ func TestNativeSkillsGateway(t *testing.T) {
 
 func TestNativeSkillsDefaultOff(t *testing.T) {
 	opt := &mcp.ServerOptions{}
-	if (&Gateway{}).configureSkills(opt, " , ") != nil || opt.GatewaySkillsHandler != nil || opt.Capabilities != nil {
+	if NewGateway(Config{}, nil).configureSkills(opt, "", false) != nil || opt.GatewaySkillsHandler != nil || opt.Capabilities != nil {
+		t.Fatal("unset variable should leave Skills disabled")
+	}
+	if NewGateway(Config{}, nil).configureSkills(opt, " , ", true) != nil || opt.GatewaySkillsHandler != nil || opt.Capabilities != nil {
 		t.Fatal("Skills extension must be opt-in")
 	}
-	if NewGateway(Config{WorkingSet: "test-profile"}, nil).configureSkills(opt, "some-server") != nil {
+	if NewGateway(Config{WorkingSet: "test-profile"}, nil).configureSkills(opt, "", true) != nil {
 		t.Fatal("Skills extension must not be activated in working-set mode")
 	}
 }
@@ -160,7 +168,7 @@ func TestNativeSkillsAuthenticatedHTTP(t *testing.T) {
 	defer cancel()
 	g := NewGateway(Config{}, nil)
 	opt := &mcp.ServerOptions{}
-	mw := g.configureSkills(opt, "allowed-but-not-active")
+	mw := g.configureSkills(opt, "allowed-but-not-active", true)
 	g.mcpServer = mcp.NewServer(&mcp.Implementation{Name: "gateway", Version: "test"}, opt)
 	g.mcpServer.AddReceivingMiddleware(mw)
 	// An allowlist entry alone must not activate this catalog server.
