@@ -33,7 +33,7 @@ func testSkillsProviders(t *testing.T, names string, want int) {
 	defer cancel()
 	g := NewGateway(Config{}, nil)
 	g.configuration = Configuration{
-		serverNames: []string{"allowed-a", "allowed-b", "not-selected", "legacy"},
+		serverNames: []string{"allowed-a", "allowed-b", "not-selected", "legacy", "offline"},
 		servers:     map[string]catalog.Server{},
 	}
 	opt := &mcp.ServerOptions{}
@@ -50,6 +50,12 @@ func testSkillsProviders(t *testing.T, names string, want int) {
 	var breakPagination atomic.Bool
 	for _, name := range g.configuration.ServerNames() {
 		g.configuration.servers[name] = catalog.Server{Image: "fake-image"}
+		if name == "offline" {
+			getter := &clientGetter{err: fmt.Errorf("offline")}
+			getter.once.Do(func() {})
+			g.clientPool.keptClients[clientKey{serverName: name, session: ss}] = keptClient{Getter: getter}
+			continue
+		}
 		// The legacy source does not advertise the extension. It must never receive Skills requests.
 		providerOptions := &mcp.ServerOptions{HasResources: true}
 		if name != "legacy" {

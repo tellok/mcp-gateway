@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/docker/mcp-gateway/pkg/catalog"
+	"github.com/docker/mcp-gateway/pkg/log"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -70,7 +71,7 @@ func (g *Gateway) configureSkills(options *mcp.ServerOptions, names string, conf
 		if p != nil && p.Cursor != "" {
 			return nil, &jsonrpc.Error{Code: -32602, Message: "invalid skills cursor"}
 		}
-		entries, err := g.listSkills(ctx, ss, allow)
+		entries, err := g.listSkills(ctx, ss, allow, all)
 		if err != nil {
 			return nil, err
 		}
@@ -112,7 +113,7 @@ func (g *Gateway) configureSkills(options *mcp.ServerOptions, names string, conf
 			if method != "resources/read" || !ok || r.Params == nil || !strings.HasPrefix(r.Params.URI, skillsURIBase) {
 				return next(ctx, method, req)
 			}
-			entries, err := g.listSkills(ctx, r.Session, allow)
+			entries, err := g.listSkills(ctx, r.Session, allow, all)
 			if err != nil {
 				return nil, err
 			}
@@ -155,7 +156,7 @@ func (g *Gateway) configureSkills(options *mcp.ServerOptions, names string, conf
 	}
 }
 
-func (g *Gateway) listSkills(ctx context.Context, ss *mcp.ServerSession, allow map[string]bool) ([]gatewaySkill, error) {
+func (g *Gateway) listSkills(ctx context.Context, ss *mcp.ServerSession, allow map[string]bool, all bool) ([]gatewaySkill, error) {
 	var out []gatewaySkill
 	// Snapshot active configuration, not the catalog or registry.
 	g.configurationMu.Lock()
@@ -175,6 +176,11 @@ func (g *Gateway) listSkills(ctx context.Context, ss *mcp.ServerSession, allow m
 		err := func() error {
 			client, err := g.clientPool.AcquireClient(ctx, backend, getClientConfig(ss, g.mcpServer))
 			if err != nil {
+				// Discovery also probes non-Skills servers, including offline devices.
+				if all && ctx.Err() == nil {
+					log.Logf("Skills: skipping unreachable server %q during capability discovery", backend.Name)
+					return nil
+				}
 				return fmt.Errorf("provider unavailable")
 			}
 			defer g.clientPool.ReleaseClient(client)

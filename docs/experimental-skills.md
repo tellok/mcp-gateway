@@ -33,7 +33,7 @@ extension](https://github.com/modelcontextprotocol/ext-skills) during
 `server/discover`. It does not relay change notifications from the Skills
 extension or accept unlisted/dynamic files. For safety, only static
 manifest entries are exposed. Discovery is bounded to 64 upstream pages per
-provider, 1024 skills in total and at most 512 files and 16 MiB per skill. A failed or incomplete upstream
+provider, 1024 skills in total and at most 512 files and 16 MiB per skill. In all-server mode, unreachable servers are logged and skipped during capability discovery. Named providers remain required. A failed or incomplete upstream
 list returns a JSON-RPC error instead of returning a partial list as complete. Browsing a skill is not approval to load or execute it.
 
 The vendored Go SDK needs a small patch because it rejects unknown methods
