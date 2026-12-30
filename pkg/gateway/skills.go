@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/docker/mcp-gateway/pkg/catalog"
 	"github.com/docker/mcp-gateway/pkg/log"
@@ -71,7 +73,14 @@ func (g *Gateway) configureSkills(options *mcp.ServerOptions, names string, conf
 		if p != nil && p.Cursor != "" {
 			return nil, &jsonrpc.Error{Code: -32602, Message: "invalid skills cursor"}
 		}
-		entries, err := g.listSkills(ctx, ss, allow, all)
+		var target string
+		if method != "skills/list" {
+			if p == nil || p.URI == "" {
+				return nil, &jsonrpc.Error{Code: -32602, Message: "missing skill URI"}
+			}
+			target = p.URI
+		}
+		entries, partial, err := g.listSkills(ctx, ss, allow, target)
 		if err != nil {
 			return nil, err
 		}
@@ -81,10 +90,11 @@ func (g *Gateway) configureSkills(options *mcp.ServerOptions, names string, conf
 				rows = append(rows, entry.entry)
 			}
 			payload, err := json.Marshal(rows)
-			return &mcp.GatewaySkillsResult{"skills": payload, "resultType": skillsComplete}, err
-		}
-		if p == nil || p.URI == "" {
-			return nil, &jsonrpc.Error{Code: -32602, Message: "missing skill URI"}
+			result := &mcp.GatewaySkillsResult{"skills": payload, "resultType": skillsComplete}
+			if partial {
+				result.SetMeta(map[string]any{"docker.com/skillsPartial": true})
+			}
+			return result, err
 		}
 		for _, entry := range entries {
 			if entry.publicURI != p.URI {
@@ -113,7 +123,7 @@ func (g *Gateway) configureSkills(options *mcp.ServerOptions, names string, conf
 			if method != "resources/read" || !ok || r.Params == nil || !strings.HasPrefix(r.Params.URI, skillsURIBase) {
 				return next(ctx, method, req)
 			}
-			entries, err := g.listSkills(ctx, r.Session, allow, all)
+			entries, _, err := g.listSkills(ctx, r.Session, allow, r.Params.URI)
 			if err != nil {
 				return nil, err
 			}
@@ -156,13 +166,13 @@ func (g *Gateway) configureSkills(options *mcp.ServerOptions, names string, conf
 	}
 }
 
-func (g *Gateway) listSkills(ctx context.Context, ss *mcp.ServerSession, allow map[string]bool, all bool) ([]gatewaySkill, error) {
+func (g *Gateway) listSkills(ctx context.Context, ss *mcp.ServerSession, allow map[string]bool, target string) ([]gatewaySkill, bool, error) {
 	var out []gatewaySkill
 	// Snapshot active configuration, not the catalog or registry.
 	g.configurationMu.Lock()
 	var backends []*catalog.ServerConfig
 	for _, name := range g.configuration.ServerNames() {
-		if !allow[name] {
+		if !allow[name] || (target != "" && !strings.HasPrefix(target, skillServerPrefix(name))) {
 			continue
 		}
 		config, _, found := g.configuration.Find(name)
@@ -171,77 +181,105 @@ func (g *Gateway) listSkills(ctx context.Context, ss *mcp.ServerSession, allow m
 		}
 	}
 	g.configurationMu.Unlock()
-	seen := make(map[string]bool)
+	partial := false
 	for _, backend := range backends {
-		err := func() error {
-			client, err := g.clientPool.AcquireClient(ctx, backend, getClientConfig(ss, g.mcpServer))
-			if err != nil {
-				// Discovery also probes non-Skills servers, including offline devices.
-				if all && ctx.Err() == nil {
-					log.Logf("Skills: skipping unreachable server %q during capability discovery", backend.Name)
-					return nil
-				}
-				return fmt.Errorf("provider unavailable")
-			}
-			defer g.clientPool.ReleaseClient(client)
-			session := client.Session()
-			init := session.InitializeResult()
-			if init == nil || init.Capabilities == nil {
-				return fmt.Errorf("missing initialized capabilities")
-			}
-			if _, ok := init.Capabilities.Extensions[skillsExtension]; !ok {
-				return nil
-			}
-			if init.Capabilities.Resources == nil {
-				return fmt.Errorf("Skills advertised without Resources")
-			}
-			cursor := ""
-			cursors := make(map[string]bool)
-			for page := 0; page < 64; page++ {
-				if cursors[cursor] {
-					return fmt.Errorf("repeated pagination cursor")
-				}
-				cursors[cursor] = true
-				result, err := session.GatewaySkillsList(ctx, &mcp.GatewaySkillsParams{Cursor: cursor})
-				if err != nil || result == nil {
-					return fmt.Errorf("skills/list call failed")
-				}
-				var entries []json.RawMessage
-				if json.Unmarshal((*result)["skills"], &entries) != nil || entries == nil {
-					return fmt.Errorf("invalid skills/list response")
-				}
-				for _, entry := range entries {
-					row, ok := rewriteSkill(backend, entry)
-					if !ok {
-						return fmt.Errorf("invalid, unsupported or oversized skill manifest")
-					}
-					if seen[row.publicURI] {
-						return fmt.Errorf("duplicate skill URI")
-					}
-					if len(out) == 1024 {
-						return fmt.Errorf("aggregate exceeds 1024 skills")
-					}
-					seen[row.publicURI] = true
-					out = append(out, row)
-				}
-				cursor = ""
-				if next := (*result)["nextCursor"]; len(next) > 0 && json.Unmarshal(next, &cursor) != nil {
-					return fmt.Errorf("invalid pagination cursor")
-				}
-				if cursor == "" {
-					return nil
-				}
-			}
-			return fmt.Errorf("upstream discovery exceeds 64 pages")
-		}()
-		if err != nil {
-			return nil, &jsonrpc.Error{Code: -32000, Message: fmt.Sprintf("skill discovery incomplete for %q: %s", backend.Name, err)}
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
 		}
+		rows, skipped, err := g.providerSkills(ctx, ss, backend, 1024-len(out))
+		if err != nil {
+			log.Logf("Skills: skipping provider %q: %s", backend.Name, err)
+			partial = true
+			continue
+		}
+		if skipped > 0 {
+			log.Logf("Skills: skipped %d invalid or duplicate manifests from %q", skipped, backend.Name)
+			partial = true
+		}
+		out = append(out, rows...)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return out, nil
+	if partial && len(out) == 0 {
+		return nil, false, &jsonrpc.Error{Code: -32000, Message: "skill discovery incomplete: no usable skills"}
+	}
+	return out, partial, nil
+}
+
+// Stage each provider separately so failed pagination never publishes a prefix.
+func (g *Gateway) providerSkills(ctx context.Context, ss *mcp.ServerSession, backend *catalog.ServerConfig, limit int) ([]gatewaySkill, int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var rows []gatewaySkill
+	skipped := 0
+	seen := make(map[string]int)
+	client, err := g.clientPool.AcquireClient(ctx, backend, getClientConfig(ss, g.mcpServer))
+	if err != nil {
+		return nil, 0, fmt.Errorf("provider unavailable")
+	}
+	defer g.clientPool.ReleaseClient(client)
+	session := client.Session()
+	init := session.InitializeResult()
+	if init == nil || init.Capabilities == nil {
+		return nil, 0, fmt.Errorf("missing initialized capabilities")
+	}
+	if _, ok := init.Capabilities.Extensions[skillsExtension]; !ok {
+		return rows, skipped, nil
+	}
+	if init.Capabilities.Resources == nil {
+		return nil, 0, fmt.Errorf("Skills advertised without Resources")
+	}
+	cursor := ""
+	cursors := make(map[string]bool)
+	for page := 0; page < 64; page++ {
+		if cursors[cursor] {
+			return nil, 0, fmt.Errorf("repeated pagination cursor")
+		}
+		cursors[cursor] = true
+		result, err := session.GatewaySkillsList(ctx, &mcp.GatewaySkillsParams{Cursor: cursor})
+		if err != nil || result == nil {
+			return nil, 0, fmt.Errorf("skills/list call failed")
+		}
+		var entries []json.RawMessage
+		if json.Unmarshal((*result)["skills"], &entries) != nil || entries == nil {
+			return nil, 0, fmt.Errorf("invalid skills/list response")
+		}
+		for _, entry := range entries {
+			row, ok := rewriteSkill(backend, entry)
+			if !ok {
+				skipped++
+				continue
+			}
+			if index, exists := seen[row.publicURI]; exists {
+				// Neither copy can safely define the files for this URI.
+				if rows[index].backend != nil {
+					rows[index] = gatewaySkill{}
+					skipped++
+				}
+				skipped++
+				continue
+			}
+			if len(rows) == limit {
+				return nil, 0, fmt.Errorf("aggregate exceeds 1024 skills")
+			}
+			seen[row.publicURI] = len(rows)
+			rows = append(rows, row)
+		}
+		cursor = ""
+		if next := (*result)["nextCursor"]; len(next) > 0 && json.Unmarshal(next, &cursor) != nil {
+			return nil, 0, fmt.Errorf("invalid pagination cursor")
+		}
+		if cursor == "" {
+			rows = slices.DeleteFunc(rows, func(row gatewaySkill) bool { return row.backend == nil })
+			return rows, skipped, nil
+		}
+	}
+	return nil, 0, fmt.Errorf("upstream discovery exceeds 64 pages")
+}
+
+func skillServerPrefix(server string) string {
+	return skillsURIBase + base64.RawURLEncoding.EncodeToString([]byte(server)) + "/"
 }
 
 func namespaceSkillURI(server, raw string) (string, *url.URL, bool) {
@@ -262,7 +300,7 @@ func namespaceSkillURI(server, raw string) (string, *url.URL, bool) {
 	}
 	enc := base64.RawURLEncoding.EncodeToString
 	origin := enc([]byte(u.Scheme + "://" + u.Host))
-	prefix := skillsURIBase + enc([]byte(server)) + "/" + origin + "/"
+	prefix := skillServerPrefix(server) + origin + "/"
 	if u.Host != "" {
 		prefix += url.PathEscape(u.Host) + "/"
 	}
@@ -274,6 +312,16 @@ func rewriteSkill(backend *catalog.ServerConfig, raw json.RawMessage) (gatewaySk
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(raw, &fields) != nil || fields == nil {
 		return row, false
+	}
+	// Older providers put metadata at the root. Never override an explicit frontmatter.
+	if _, present := fields["frontmatter"]; !present {
+		var name, description string
+		if json.Unmarshal(fields["name"], &name) != nil || json.Unmarshal(fields["description"], &description) != nil || description == "" {
+			return row, false
+		}
+		fields["frontmatter"], _ = json.Marshal(map[string]string{"name": name, "description": description})
+		delete(fields, "name")
+		delete(fields, "description")
 	}
 	var original string
 	var fm struct {

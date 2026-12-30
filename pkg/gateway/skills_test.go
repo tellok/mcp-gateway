@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -47,7 +48,8 @@ func testSkillsProviders(t *testing.T, names string, want int) {
 	}
 	defer ss.Close()
 
-	var breakPagination atomic.Bool
+	var breakPagination, injectInvalid atomic.Bool
+	var bCalls atomic.Int32
 	for _, name := range g.configuration.ServerNames() {
 		g.configuration.servers[name] = catalog.Server{Image: "fake-image"}
 		if name == "offline" {
@@ -65,9 +67,15 @@ func testSkillsProviders(t *testing.T, names string, want int) {
 		file := "test content " + name
 		digest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(file)))
 		manifest := json.RawMessage(fmt.Sprintf(`{"uri":"skill://demo/SKILL.md","frontmatter":{"name":"demo","description":"A harmless demo"},"resources":[{"uri":"skill://demo/SKILL.md","digest":%q,"size":%d},{"uri":"skill://demo/examples/example.md","digest":%q,"size":%d}]}`, digest, len(file), digest, len(file)))
+		if name == "allowed-a" {
+			manifest = json.RawMessage(strings.Replace(string(manifest), `"frontmatter":{"name":"demo","description":"A harmless demo"}`, `"name":"demo","description":"A harmless demo"`, 1))
+		}
 		providerOptions.GatewaySkillsHandler = func(_ context.Context, method string, _ *mcp.ServerSession, p *mcp.GatewaySkillsParams) (*mcp.GatewaySkillsResult, error) {
 			if name == "legacy" || (names != "" && name == "not-selected") {
 				t.Error("ineligible upstream received a request")
+			}
+			if name == "allowed-b" {
+				bCalls.Add(1)
 			}
 			if method == "skills/get" {
 				if p.URI != "skill://demo/SKILL.md" {
@@ -75,11 +83,18 @@ func testSkillsProviders(t *testing.T, names string, want int) {
 				}
 				return &mcp.GatewaySkillsResult{"skill": manifest}, nil
 			}
-			if p == nil || p.Cursor == "" || (name == "allowed-b" && breakPagination.Load()) {
+			if name == "allowed-b" && breakPagination.Load() {
+				return &mcp.GatewaySkillsResult{"skills": json.RawMessage("[" + string(manifest) + "]"), "nextCursor": json.RawMessage(`"page-2"`)}, nil
+			}
+			if p == nil || p.Cursor == "" {
 				return &mcp.GatewaySkillsResult{"skills": json.RawMessage(`[]`), "nextCursor": json.RawMessage(`"page-2"`)}, nil
 			}
 			if p.Cursor != "page-2" {
 				t.Errorf("unexpected cursor %q", p.Cursor)
+			}
+			if injectInvalid.Load() && name == "allowed-a" {
+				duplicate := strings.ReplaceAll(string(manifest), "demo", "duplicate")
+				return &mcp.GatewaySkillsResult{"skills": json.RawMessage(`[{},` + duplicate + "," + duplicate + "," + string(manifest) + "]")}, nil
 			}
 			return &mcp.GatewaySkillsResult{"skills": json.RawMessage("[" + string(manifest) + "]")}, nil
 		}
@@ -122,8 +137,9 @@ func testSkillsProviders(t *testing.T, names string, want int) {
 	}
 	type testFile struct{ URI, Digest string }
 	var entries []struct {
-		URI       string
-		Resources []testFile
+		Frontmatter struct{ Name, Description string }
+		URI         string
+		Resources   []testFile
 	}
 	if err := json.Unmarshal((*listed)["skills"], &entries); err != nil || len(entries) != want {
 		t.Fatalf("expected %d paginated sources: %v (%+v)", want, err, entries)
@@ -131,10 +147,20 @@ func testSkillsProviders(t *testing.T, names string, want int) {
 	if entries[0].URI == entries[1].URI {
 		t.Fatal("namespace collision")
 	}
+	if names != "" && listed.GetMeta()["docker.com/skillsPartial"] != nil {
+		t.Fatal("healthy allowlist marked partial")
+	}
 	for i, entry := range entries {
+		if entry.Frontmatter.Name != "demo" || entry.Frontmatter.Description != "A harmless demo" {
+			t.Fatal("missing normalized metadata")
+		}
 		actual, err := session.GatewaySkillsGet(ctx, &mcp.GatewaySkillsParams{URI: entry.URI})
 		if err != nil || (*actual)["skill"] == nil {
 			t.Fatalf("skills/get: %v", err)
+		}
+		var got struct{ Frontmatter struct{ Name string } }
+		if json.Unmarshal((*actual)["skill"], &got) != nil || got.Frontmatter.Name != "demo" {
+			t.Fatal("get failed to normalize metadata")
 		}
 		for _, resource := range entry.Resources {
 			result, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: resource.URI})
@@ -150,9 +176,45 @@ func testSkillsProviders(t *testing.T, names string, want int) {
 	if _, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: entries[0].URI + "/unlisted"}); err == nil {
 		t.Fatal("read accepted an unlisted artifact")
 	}
+	if names == "" {
+		if listed.GetMeta()["docker.com/skillsPartial"] != true {
+			t.Fatal("offline server not reported")
+		}
+		return
+	}
+	injectInvalid.Store(true)
+	checkPartial := func(count int) {
+		t.Helper()
+		result, err := session.GatewaySkillsList(ctx, nil)
+		if err != nil || result.GetMeta()["docker.com/skillsPartial"] != true {
+			t.Fatalf("expected partial list, got %v, %v", result, err)
+		}
+		var got []struct{ URI string }
+		if json.Unmarshal((*result)["skills"], &got) != nil || len(got) != count || got[0].URI != entries[0].URI {
+			t.Fatalf("unexpected surviving skills: %v", got)
+		}
+	}
+	checkPartial(2)
 	breakPagination.Store(true)
-	if result, err := session.GatewaySkillsList(ctx, nil); err == nil || result != nil {
-		t.Fatal("partial results must not be labeled complete when a provider fails pagination")
+	checkPartial(1)
+	before := bCalls.Load()
+	if _, err := session.GatewaySkillsGet(ctx, &mcp.GatewaySkillsParams{URI: entries[0].URI}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.ReadResource(ctx, &mcp.ReadResourceParams{URI: entries[0].URI}); err != nil {
+		t.Fatal(err)
+	}
+	if bCalls.Load() != before {
+		t.Fatal("targeted lookup contacted unrelated provider")
+	}
+	if _, err := session.GatewaySkillsGet(ctx, &mcp.GatewaySkillsParams{URI: entries[1].URI}); err == nil {
+		t.Fatal("incomplete provider exposed a skill")
+	}
+	injectInvalid.Store(false)
+	breakPagination.Store(false)
+	recovered, err := session.GatewaySkillsList(ctx, nil)
+	if err != nil || recovered.GetMeta()["docker.com/skillsPartial"] != nil || string((*recovered)["skills"]) != string((*listed)["skills"]) {
+		t.Fatalf("expected original list after recovery, got %v, %v", recovered, err)
 	}
 }
 

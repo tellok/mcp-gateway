@@ -33,8 +33,25 @@ extension](https://github.com/modelcontextprotocol/ext-skills) during
 `server/discover`. It does not relay change notifications from the Skills
 extension or accept unlisted/dynamic files. For safety, only static
 manifest entries are exposed. Discovery is bounded to 64 upstream pages per
-provider, 1024 skills in total and at most 512 files and 16 MiB per skill. In all-server mode, unreachable servers are logged and skipped during capability discovery. Named providers remain required. A failed or incomplete upstream
-list returns a JSON-RPC error instead of returning a partial list as complete. Browsing a skill is not approval to load or execute it.
+provider, 1024 skills in total and at most 512 files and 16 MiB per skill.
+
+Discovery isolates failures in both allowlist and all-server modes. A malformed
+manifest is skipped. Duplicate public URIs are excluded, including the first
+copy. When frontmatter is absent, the gateway converts top-level name and
+description strings into frontmatter for both list and get. All normal URI,
+resource and integrity checks still apply.
+
+Each provider gets a 15-second discovery context. If a provider is unavailable,
+fails pagination or exceeds the remaining aggregate capacity, its entire
+contribution is discarded. The gateway logs omissions and sets
+`_meta["docker.com/skillsPartial"]` to true on the surviving list.
+`resultType: "complete"` indicates a finished RPC, not provider coverage.
+Clients should avoid treating missing entries in a partial list as deletions.
+If discovery encountered failures and no skills survived, the gateway returns
+a JSON-RPC error. A clean empty list is still valid. Get and read only discover
+the active, allowed provider identified by the public URI.
+
+Browsing a skill is not approval to load or execute it.
 
 The vendored Go SDK needs a small patch because it rejects unknown methods
 before receiving middleware; the methods remain part of the existing
