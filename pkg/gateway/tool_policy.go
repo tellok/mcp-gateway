@@ -40,7 +40,9 @@ func (e *invokePolicyError) Unwrap() error {
 func (g *Gateway) withInvokePolicy(serverName, toolName string, next mcp.ToolHandler) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		if g.policyClient != nil {
+			g.configurationMu.Lock()
 			policyReq := g.configuration.policyRequest(serverName, toolName, policy.ActionInvoke)
+			g.configurationMu.Unlock()
 			decision, err := g.policyClient.Evaluate(ctx, policyReq)
 			event := buildAuditEvent(policyReq, decision, err, auditClientInfoFromSession(req.Session))
 			submitAuditEvent(g.policyClient, event)

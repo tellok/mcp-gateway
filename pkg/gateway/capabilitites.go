@@ -13,6 +13,7 @@ import (
 
 	"github.com/docker/mcp-gateway/pkg/catalog"
 	"github.com/docker/mcp-gateway/pkg/log"
+	mcpclient "github.com/docker/mcp-gateway/pkg/mcp"
 	"github.com/docker/mcp-gateway/pkg/telemetry"
 )
 
@@ -127,7 +128,7 @@ func (caps *Capabilities) getResourceTemplateByURITemplate(resource string) (Res
 	return ResourceTemplateRegistration{}, fmt.Errorf("unable to find resource template")
 }
 
-func (g *Gateway) listCapabilities(ctx context.Context, serverNames []string, clientConfig *clientConfig) (*Capabilities, error) {
+func (g *Gateway) listCapabilities(ctx context.Context, cfg Configuration, serverNames []string, clientConfig *clientConfig) (*Capabilities, error) {
 	var (
 		lock            sync.Mutex
 		allCapabilities []Capabilities
@@ -136,7 +137,7 @@ func (g *Gateway) listCapabilities(ctx context.Context, serverNames []string, cl
 	errs, ctx := errgroup.WithContext(ctx)
 	errs.SetLimit(runtime.NumCPU())
 	for _, serverName := range serverNames {
-		serverConfig, toolGroup, found := g.configuration.Find(serverName)
+		serverConfig, toolGroup, found := cfg.Find(serverName)
 
 		switch {
 		case !found:
@@ -145,38 +146,45 @@ func (g *Gateway) listCapabilities(ctx context.Context, serverNames []string, cl
 		// It's an MCP Server
 		case serverConfig != nil:
 			errs.Go(func() error {
-				client, err := g.clientPool.AcquireClient(ctx, serverConfig, clientConfig)
+				var client mcpclient.Client
+				var err error
+				ctx := ctx
+				if serverConfig.IsRemote() {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, remoteProbeTimeout)
+					defer cancel()
+					client = mcpclient.NewRemoteDiscoveryClient(serverConfig, remoteProbeTimeout)
+					err = client.Initialize(ctx, nil, false, nil, nil, nil)
+					if err == nil {
+						defer client.Session().Close()
+					}
+				} else {
+					client, err = g.clientPool.AcquireClient(ctx, serverConfig, clientConfig)
+					if err == nil {
+						defer g.clientPool.ReleaseClient(client)
+					}
+				}
 				if err != nil {
 					log.Logf("  > Can't start %s: %s", serverConfig.Name, err)
+					if serverConfig.IsRemote() {
+						cached := g.lastRemoteTools(cfg, serverConfig)
+						lock.Lock()
+						allCapabilities = append(allCapabilities, Capabilities{Tools: cached})
+						lock.Unlock()
+					}
 					return nil
 				}
-				defer g.clientPool.ReleaseClient(client)
-
 				var capabilities Capabilities
 
-				tools, err := client.Session().ListTools(ctx, &mcp.ListToolsParams{})
+				tools, err := listToolPages(ctx, client.Session())
 				if err != nil {
 					log.Logf("  > Can't list tools %s: %s", serverConfig.Name, err)
-				} else {
-					// Record the number of tools discovered from this server
-					telemetry.RecordToolList(ctx, serverConfig.Name, len(tools.Tools))
-
-					// Determine the prefix to use for this server's tools
-					prefix := g.getToolNamePrefix(serverConfig)
-					relayedDialects := newRelayedDialects()
-
-					for _, tool := range tools.Tools {
-						if tool == nil {
-							log.Logf("  > Ignoring invalid nil tool from %s", serverConfig.Name)
-							continue
-						}
-						if !isToolEnabled(g.configuration, serverConfig.Name, serverConfig.Spec.Image, tool.Name, g.ToolNames) {
-							continue
-						}
-
-						capabilities.Tools = append(capabilities.Tools, g.toolRegistration(ctx, serverConfig, tool, prefix, relayedDialects))
+					if serverConfig.IsRemote() {
+						capabilities.Tools = g.lastRemoteTools(cfg, serverConfig)
 					}
-					relayedDialects.report(serverConfig.Name)
+				} else {
+					telemetry.RecordToolList(ctx, serverConfig.Name, len(tools))
+					capabilities.Tools = g.registerListedTools(ctx, cfg, serverConfig, tools)
 				}
 
 				prompts, err := client.Session().ListPrompts(ctx, &mcp.ListPromptsParams{})
@@ -268,7 +276,7 @@ func (g *Gateway) listCapabilities(ctx context.Context, serverNames []string, cl
 			}
 
 			for _, tool := range *toolGroup {
-				if !isToolEnabled(g.configuration, serverName, "", tool.Name, g.ToolNames) {
+				if !isToolEnabled(cfg, serverName, "", tool.Name, g.ToolNames) {
 					continue
 				}
 
@@ -377,4 +385,17 @@ func isToolEnabled(configuration Configuration, serverName, serverImage, toolNam
 	}
 
 	return false
+}
+
+func (g *Gateway) registerListedTools(ctx context.Context, cfg Configuration, sc *catalog.ServerConfig, tools []*mcp.Tool) []ToolRegistration {
+	prefix := g.getToolNamePrefix(sc)
+	relayed := newRelayedDialects()
+	var registrations []ToolRegistration
+	for _, tool := range tools {
+		if isToolEnabled(cfg, sc.Name, sc.Spec.Image, tool.Name, g.ToolNames) {
+			registrations = append(registrations, g.toolRegistration(ctx, sc, tool, prefix, relayed))
+		}
+	}
+	relayed.report(sc.Name)
+	return registrations
 }

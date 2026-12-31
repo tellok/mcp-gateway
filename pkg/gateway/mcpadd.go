@@ -258,6 +258,7 @@ func addServerHandler(g *Gateway, clientConfig *clientConfig) mcp.ToolHandler {
 				}
 				return nil, fmt.Errorf("failed to update server capabilities: %w", err)
 			}
+			g.watchRemoteLocked(g.configuration, serverName)
 			g.capabilitiesMu.Unlock()
 		}
 

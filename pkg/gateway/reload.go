@@ -29,7 +29,7 @@ func (g *Gateway) reloadConfiguration(ctx context.Context, configuration Configu
 	// List all the available tools.
 	startList := time.Now()
 	log.Log("- Listing MCP tools...")
-	capabilities, err := g.listCapabilities(ctx, serverNames, clientConfig)
+	capabilities, err := g.listCapabilities(ctx, configuration, serverNames, clientConfig)
 	if err != nil {
 		return fmt.Errorf("listing resources: %w", err)
 	}
@@ -49,9 +49,21 @@ func (g *Gateway) reloadConfiguration(ctx context.Context, configuration Configu
 	// Update capabilities
 	// Clear existing capabilities per server and register new ones
 
+	g.configurationMu.Lock()
+	defer g.configurationMu.Unlock()
 	// Lock for reading/writing capability tracking
 	g.capabilitiesMu.Lock()
 	defer g.capabilitiesMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	g.configuration = configuration
+	for name, w := range g.remoteWatches {
+		w.stop()
+		delete(g.remoteWatches, name)
+	}
+	g.serverAvailableCapabilities = make(map[string]*Capabilities)
 
 	// Clear all existing capabilities from tracked servers
 	for _, oldCaps := range g.serverCapabilities {
@@ -216,6 +228,9 @@ func (g *Gateway) reloadConfiguration(ctx context.Context, configuration Configu
 		)
 	}
 
+	for _, name := range serverNames {
+		g.watchRemoteLocked(configuration, name)
+	}
 	g.health.SetHealthy()
 
 	return nil
@@ -252,8 +267,14 @@ func diffStringSlices(older, newer []string) (additions, removals []string) {
 }
 
 func (g *Gateway) filterToolCapabilitiesByPolicy(ctx context.Context, configuration Configuration, caps *Capabilities, logLabel string) *Capabilities {
+	filtered, _ := g.evaluateToolPolicy(ctx, configuration, caps, logLabel)
+	return filtered
+}
+
+func (g *Gateway) evaluateToolPolicy(ctx context.Context, configuration Configuration, caps *Capabilities, logLabel string) (*Capabilities, error) {
+	var policyErr error
 	if caps == nil {
-		return &Capabilities{}
+		return &Capabilities{}, nil
 	}
 
 	toolAllowed := make([]bool, len(caps.Tools))
@@ -271,6 +292,7 @@ func (g *Gateway) filterToolCapabilitiesByPolicy(ctx context.Context, configurat
 			submitAuditEvent(g.policyClient, event)
 		}
 		if err != nil {
+			policyErr = err
 			// Fail-closed: deny all tools on batch error.
 			log.Logf("batch policy check failed for %ss: %v (denying all)", logLabel, err)
 		} else {
@@ -296,7 +318,7 @@ func (g *Gateway) filterToolCapabilitiesByPolicy(ctx context.Context, configurat
 		}
 	}
 
-	return filterCapabilitiesByAllowedTools(caps, toolAllowed)
+	return filterCapabilitiesByAllowedTools(caps, toolAllowed), policyErr
 }
 
 func (g *Gateway) filterPromptCapabilitiesByPolicy(ctx context.Context, configuration Configuration, caps *Capabilities) *Capabilities {
@@ -395,7 +417,7 @@ func (g *Gateway) reloadServerCapabilities(ctx context.Context, serverName strin
 	}
 
 	// Get current newServerCaps from the server (this reflects the server's current state after it notified us of changes)
-	newServerCaps, err := g.listCapabilities(ctx, []string{serverName}, clientConfig)
+	newServerCaps, err := g.listCapabilities(ctx, g.configuration, []string{serverName}, clientConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list capabilities for %s: %w", serverName, err)
 	}
@@ -604,6 +626,10 @@ func (g *Gateway) removeServerConfiguration(_ context.Context, serverName string
 	g.capabilitiesMu.Lock()
 	defer g.capabilitiesMu.Unlock()
 
+	if w, ok := g.remoteWatches[serverName]; ok {
+		w.stop()
+		delete(g.remoteWatches, serverName)
+	}
 	// Get old capabilities for this server
 	oldCaps := g.serverCapabilities[serverName]
 	if oldCaps == nil {

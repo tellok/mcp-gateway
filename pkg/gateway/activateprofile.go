@@ -223,6 +223,7 @@ func (g *Gateway) ActivateProfile(ctx context.Context, ws workingset.WorkingSet)
 			// Continue with other servers even if this one fails
 			continue
 		}
+		g.watchRemoteLocked(g.configuration, serverName)
 		g.capabilitiesMu.Unlock()
 
 		activatedServers = append(activatedServers, serverName)

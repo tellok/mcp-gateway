@@ -123,7 +123,9 @@ func (g *Gateway) findToolsByEmbedding(ctx context.Context, prompt string) ([]ma
 		}
 
 		// Look up the tool registration
+		g.capabilitiesMu.RLock()
 		toolReg, ok := g.toolRegistrations[toolName]
+		g.capabilitiesMu.RUnlock()
 		if !ok {
 			log.Logf("Warning: tool %s not found in registrations", toolName)
 			continue

@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	seclient "github.com/docker/secrets-engine/client"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -21,17 +22,23 @@ import (
 )
 
 type remoteMCPClient struct {
-	config      *catalog.ServerConfig
-	client      *mcp.Client
-	session     *mcp.ClientSession
-	roots       []*mcp.Root
-	initialized atomic.Bool
+	config         *catalog.ServerConfig
+	client         *mcp.Client
+	session        *mcp.ClientSession
+	roots          []*mcp.Root
+	initialized    atomic.Bool
+	requestTimeout time.Duration
 }
 
 func NewRemoteMCPClient(config *catalog.ServerConfig) Client {
 	return &remoteMCPClient{
 		config: config,
 	}
+}
+
+// NewRemoteDiscoveryClient also limits detached SDK requests such as session DELETE.
+func NewRemoteDiscoveryClient(config *catalog.ServerConfig, timeout time.Duration) Client {
+	return &remoteMCPClient{config: config, requestTimeout: timeout}
 }
 
 func (c *remoteMCPClient) Initialize(ctx context.Context, _ *mcp.InitializeParams, verbose bool, _ *mcp.ServerSession, _ *mcp.Server, _ CapabilityRefresher) error {
@@ -127,6 +134,7 @@ func (c *remoteMCPClient) Initialize(ctx context.Context, _ *mcp.InitializeParam
 
 	// Create HTTP client with custom headers
 	httpClient := &http.Client{
+		Timeout: c.requestTimeout,
 		Transport: &headerRoundTripper{
 			base:    baseTransport,
 			headers: headers,

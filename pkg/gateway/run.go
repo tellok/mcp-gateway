@@ -74,6 +74,8 @@ type Gateway struct {
 
 	// Track registered capabilities per server for proper reload handling
 	capabilitiesMu              sync.RWMutex
+	remoteCtx                   context.Context
+	remoteWatches               map[string]remoteWatch
 	serverCapabilities          map[string]*ServerCapabilities
 	serverAvailableCapabilities map[string]*Capabilities
 
@@ -139,6 +141,12 @@ func (g *Gateway) filterByPolicy(ctx context.Context, cfg *Configuration) {
 }
 
 func (g *Gateway) Run(ctx context.Context) error {
+	ctx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	if !g.DryRun {
+		g.remoteCtx = ctx
+		g.remoteWatches = make(map[string]remoteWatch)
+	}
 	// Initialize telemetry
 	telemetry.Init()
 
@@ -434,9 +442,6 @@ func (g *Gateway) Run(ctx context.Context) error {
 
 					if err := g.reloadConfiguration(ctx, configuration, nil, nil); err != nil {
 						log.Logf("> Unable to list capabilities: %s", err)
-						g.configurationMu.Lock()
-						g.configuration = configuration
-						g.configurationMu.Unlock()
 						continue
 					}
 				}
@@ -856,9 +861,6 @@ func (g *Gateway) SetMCPServer(server *mcp.Server) {
 // ReloadConfiguration reloads the gateway configuration and capabilities
 // This is useful for programmatic configuration updates
 func (g *Gateway) ReloadConfiguration(ctx context.Context, configuration Configuration, serverNames []string, clientConfig *clientConfig) error {
-	g.configurationMu.Lock()
-	g.configuration = configuration
-	g.configurationMu.Unlock()
 	return g.reloadConfiguration(ctx, configuration, serverNames, clientConfig)
 }
 

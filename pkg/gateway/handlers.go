@@ -102,8 +102,10 @@ func (g *Gateway) withPOCIToolTelemetry(serverName string, tool catalog.Tool, ne
 func (g *Gateway) mcpServerToolHandler(serverName string, server *mcp.Server, _ *mcp.ToolAnnotations, originalToolName string) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		// Look up server configuration
+		g.configurationMu.Lock()
 		serverConfig, _, ok := g.configuration.Find(serverName)
-		if !ok {
+		g.configurationMu.Unlock()
+		if !ok || serverConfig == nil {
 			return nil, fmt.Errorf("server %q not found in configuration", serverName)
 		}
 
@@ -144,17 +146,21 @@ func (g *Gateway) mcpServerToolHandler(serverName string, server *mcp.Server, _ 
 func (g *Gateway) mcpServerPromptHandler(serverName string, server *mcp.Server) mcp.PromptHandler {
 	return func(ctx context.Context, req *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
 		// Look up server configuration
+		g.configurationMu.Lock()
 		serverConfig, _, ok := g.configuration.Find(serverName)
-		if !ok {
+		g.configurationMu.Unlock()
+		if !ok || serverConfig == nil {
 			return nil, fmt.Errorf("server %q not found in configuration", serverName)
 		}
 
 		if g.policyClient != nil {
+			g.configurationMu.Lock()
 			policyReq := g.configuration.policyRequest(
 				serverConfig.Name,
 				req.Params.Name,
 				policy.ActionPrompt,
 			)
+			g.configurationMu.Unlock()
 			decision, err := g.policyClient.Evaluate(ctx, policyReq)
 			event := buildAuditEvent(policyReq, decision, err, auditClientInfoFromSession(req.Session))
 			submitAuditEvent(g.policyClient, event)
@@ -227,8 +233,10 @@ func (g *Gateway) mcpServerPromptHandler(serverName string, server *mcp.Server) 
 func (g *Gateway) mcpServerResourceHandler(serverName string, server *mcp.Server) mcp.ResourceHandler {
 	return func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		// Look up server configuration
+		g.configurationMu.Lock()
 		serverConfig, _, ok := g.configuration.Find(serverName)
-		if !ok {
+		g.configurationMu.Unlock()
+		if !ok || serverConfig == nil {
 			return nil, fmt.Errorf("server %q not found in configuration", serverName)
 		}
 
